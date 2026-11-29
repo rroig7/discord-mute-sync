@@ -1,0 +1,652 @@
+//! The tray icon, its menu, and the hidden window that receives mic and
+//! Discord events. Everything here runs on the main (STA) thread.
+use crate::{
+    audio::{self, MicWatcher, WM_MIC_DEVICES_CHANGED, WM_MIC_MUTE_CHANGED},
+    config::{self, Config},
+    discord::{self, DiscordSettings, LinkState, LinkStatus},
+    log,
+};
+use anyhow::{Context, Result};
+use once_cell::sync::Lazy;
+use std::{
+    cell::RefCell,
+    process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicIsize, Ordering},
+    },
+};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+            LibraryLoader::GetModuleHandleW,
+            Threading::CreateMutexW,
+        },
+        UI::{
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::{
+                AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+                DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+                GetSystemMetrics, HICON, HMENU, MB_ICONINFORMATION, MB_OK, MENU_ITEM_FLAGS,
+                MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+                SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
+                WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+            },
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+const CLASS_NAME: PCWSTR = w!("DiscordMuteSyncTray");
+const WM_TRAY: u32 = WM_APP + 10;
+const WM_LINK_STATUS: u32 = WM_APP + 11;
+/// Posted by the setup wizard after it saves new settings or credentials.
+pub const WM_RELOAD: u32 = WM_APP + 12;
+const TRAY_ID: u32 = 1;
+
+const ID_ENABLED: usize = 100;
+const ID_STARTUP: usize = 101;
+const ID_SETUP: usize = 102;
+const ID_SIGN_OUT: usize = 103;
+const ID_OPEN_FOLDER: usize = 104;
+const ID_QUIT: usize = 105;
+const ID_DEVICE_DEFAULT: usize = 200;
+const ID_DEVICE_FIRST: usize = 201;
+
+static LINK: Lazy<Mutex<LinkStatus>> = Lazy::new(|| Mutex::new(LinkStatus::default()));
+static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: Lazy<u32> =
+    Lazy::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+
+struct App {
+    hwnd: HWND,
+    config: Config,
+    watcher: Option<MicWatcher>,
+    muted: Option<bool>,
+    link: LinkStatus,
+    icon: Option<HICON>,
+    /// Devices shown in the open menu, indexed from `ID_DEVICE_FIRST`.
+    menu_devices: Vec<audio::Device>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app state. Returns `None` if the state is busy (a nested
+/// message while the menu is open) or not created yet.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn settings_of(config: &Config) -> DiscordSettings {
+    DiscordSettings {
+        enabled: config.enabled,
+        client_id: config.client_id.clone(),
+    }
+}
+
+/// The tray's window, when a tray instance is running.
+pub fn find_window() -> Option<HWND> {
+    unsafe { FindWindowW(CLASS_NAME, PCWSTR::null()) }
+        .ok()
+        .filter(|hwnd| !hwnd.0.is_null())
+}
+
+fn message_box(text: &str) {
+    let text = wide(text);
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("Discord Mute Sync"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+fn launch_setup() {
+    let result = std::env::current_exe()
+        .context("locate executable")
+        .and_then(|exe| {
+            Command::new(exe)
+                .arg("--setup")
+                .spawn()
+                .context("start setup")
+        });
+    if let Err(err) = result {
+        log!("failed to open setup: {err:#}");
+    }
+}
+
+pub fn run() -> Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    let _instance = unsafe { CreateMutexW(None, true, w!("DiscordMuteSyncTray"))? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        message_box("Discord Mute Sync is already running. Look for its icon in the system tray.");
+        return Ok(());
+    }
+
+    let module = unsafe { GetModuleHandleW(None)? };
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            hInstance: module.into(),
+            lpszClassName: CLASS_NAME,
+            lpfnWndProc: Some(wnd_proc),
+            ..Default::default()
+        });
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            CLASS_NAME,
+            CLASS_NAME,
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            module,
+            None,
+        )
+    }
+    .context("create tray window")?;
+    HWND_VALUE.store(hwnd.0 as isize, Ordering::Relaxed);
+
+    let first_run = !config::exists();
+    let config = config::load();
+    if first_run {
+        if let Err(err) = config::save(&config) {
+            log!("failed to save config: {err:#}");
+        }
+        if let Err(err) = config::set_start_with_windows(true) {
+            log!("failed to enable start with Windows: {err:#}");
+        }
+    }
+
+    let mut app = App {
+        hwnd,
+        config,
+        watcher: None,
+        muted: None,
+        link: LinkStatus::default(),
+        icon: None,
+        menu_devices: Vec::new(),
+    };
+    app.rebind();
+    discord::start(
+        settings_of(&app.config),
+        app.muted.unwrap_or(false),
+        Box::new(|status| {
+            *LINK.lock().unwrap() = status;
+            let hwnd = HWND(HWND_VALUE.load(Ordering::Relaxed) as _);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_LINK_STATUS, WPARAM(0), LPARAM(0));
+            }
+        }),
+    );
+    app.add_icon();
+    let needs_setup = app.config.client_id.is_empty();
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    log!("started");
+    if needs_setup {
+        launch_setup();
+    }
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if let Some(mut app) = APP.with(|cell| cell.borrow_mut().take()) {
+        app.remove_icon();
+    }
+    Ok(())
+}
+
+impl App {
+    /// Follows the configured mic (or the default) and re-reads its state.
+    fn rebind(&mut self) {
+        if self.watcher.is_none() {
+            match MicWatcher::new(self.hwnd) {
+                Ok(watcher) => self.watcher = Some(watcher),
+                Err(err) => log!("failed to watch audio devices: {err:#}"),
+            }
+        }
+        if let Some(watcher) = self.watcher.as_mut()
+            && let Err(err) = watcher.bind(&self.config.device_id)
+        {
+            log!("no microphone to watch: {err:#}");
+        }
+        self.refresh_mute();
+    }
+
+    fn refresh_mute(&mut self) {
+        let muted = self.watcher.as_ref().and_then(|w| w.muted().ok());
+        if muted != self.muted {
+            if let Some(muted) = muted {
+                discord::notify_mute(muted);
+            }
+            self.muted = muted;
+            self.update_icon();
+        }
+    }
+
+    fn reload(&mut self) {
+        let config = config::load();
+        if config != self.config {
+            self.config = config;
+            discord::apply_settings(&settings_of(&self.config));
+            self.rebind();
+            self.update_icon();
+        }
+    }
+
+    fn save_config(&mut self) {
+        if let Err(err) = config::save(&self.config) {
+            log!("failed to save config: {err:#}");
+        }
+        discord::apply_settings(&settings_of(&self.config));
+        self.update_icon();
+    }
+
+    fn status_text(&self) -> String {
+        if !self.config.enabled {
+            return "Sync is paused".into();
+        }
+        match self.link.state {
+            LinkState::Off | LinkState::NotAuthorized => "Not set up yet".into(),
+            LinkState::DiscordNotRunning => "Waiting for Discord to start".into(),
+            LinkState::Connected => format!("Connected as {}", self.link.detail),
+            LinkState::NeedsAttention | LinkState::Retrying => self.link.detail.clone(),
+        }
+    }
+
+    fn mic_text(&self) -> String {
+        let name = self
+            .watcher
+            .as_ref()
+            .map(|w| w.device_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "No microphone".into());
+        match self.muted {
+            Some(true) => format!("{name}: muted"),
+            Some(false) => format!("{name}: live"),
+            None => name,
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        format!(
+            "Discord Mute Sync\n{}\n{}",
+            self.status_text(),
+            self.mic_text()
+        )
+    }
+
+    fn notify_data(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: self.icon.unwrap_or_default(),
+            ..Default::default()
+        };
+        let mut tip = [0_u16; 128];
+        for (slot, unit) in tip.iter_mut().take(127).zip(self.tooltip().encode_utf16()) {
+            *slot = unit;
+        }
+        data.szTip = tip;
+        data
+    }
+
+    fn rebuild_icon(&mut self) {
+        let color = match (self.config.enabled, self.link.state, self.muted) {
+            (false, _, _) => GRAY,
+            (true, LinkState::Connected, Some(true)) => RED,
+            (true, LinkState::Connected, _) => GREEN,
+            (true, LinkState::NeedsAttention | LinkState::Retrying, _) => AMBER,
+            _ => GRAY,
+        };
+        let icon = draw_icon(color, self.muted == Some(true));
+        if let Some(old) = std::mem::replace(&mut self.icon, icon) {
+            unsafe {
+                let _ = DestroyIcon(old);
+            }
+        }
+    }
+
+    fn add_icon(&mut self) {
+        self.rebuild_icon();
+        unsafe {
+            if !Shell_NotifyIconW(NIM_ADD, &self.notify_data()).as_bool() {
+                log!("failed to add the tray icon");
+            }
+        }
+    }
+
+    fn update_icon(&mut self) {
+        self.rebuild_icon();
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.notify_data());
+        }
+    }
+
+    fn remove_icon(&mut self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.notify_data());
+        }
+        if let Some(icon) = self.icon.take() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+
+    fn build_menu(&mut self) -> Result<HMENU> {
+        let menu = unsafe { CreatePopupMenu()? };
+        let devices_menu = unsafe { CreatePopupMenu()? };
+        let append = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+            let text = wide(text);
+            unsafe {
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(text.as_ptr()));
+            }
+        };
+        let checked = |on: bool| if on { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
+
+        append(menu, MF_STRING | MF_GRAYED, 0, &self.status_text());
+        append(menu, MF_STRING | MF_GRAYED, 0, &self.mic_text());
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append(
+            menu,
+            MF_STRING | checked(self.config.enabled),
+            ID_ENABLED,
+            "Sync mute to Discord",
+        );
+
+        self.menu_devices = audio::devices().unwrap_or_default();
+        let default_name = self
+            .menu_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| format!("Windows default ({})", d.name))
+            .unwrap_or_else(|| "Windows default".into());
+        let follows_default = self.config.device_id.is_empty()
+            || !self
+                .menu_devices
+                .iter()
+                .any(|d| d.id == self.config.device_id);
+        append(
+            devices_menu,
+            MF_STRING | checked(follows_default),
+            ID_DEVICE_DEFAULT,
+            &default_name,
+        );
+        for (index, device) in self.menu_devices.iter().enumerate() {
+            let on = !follows_default && device.id == self.config.device_id;
+            append(
+                devices_menu,
+                MF_STRING | checked(on),
+                ID_DEVICE_FIRST + index,
+                &device.name,
+            );
+        }
+        append(
+            menu,
+            MF_STRING | MF_POPUP,
+            devices_menu.0 as usize,
+            "Microphone",
+        );
+        append(
+            menu,
+            MF_STRING | checked(config::start_with_windows()),
+            ID_STARTUP,
+            "Start with Windows",
+        );
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        let has_auth = discord::load_auth().is_some();
+        append(
+            menu,
+            MF_STRING,
+            ID_SETUP,
+            if has_auth {
+                "Set up again…"
+            } else {
+                "Set up Discord…"
+            },
+        );
+        append(
+            menu,
+            MF_STRING
+                | if has_auth {
+                    MENU_ITEM_FLAGS(0)
+                } else {
+                    MF_GRAYED
+                },
+            ID_SIGN_OUT,
+            "Sign out of Discord",
+        );
+        append(menu, MF_STRING, ID_OPEN_FOLDER, "Open data folder");
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append(menu, MF_STRING, ID_QUIT, "Quit");
+        Ok(menu)
+    }
+
+    fn handle_command(&mut self, id: usize) {
+        match id {
+            ID_ENABLED => {
+                self.config.enabled = !self.config.enabled;
+                self.save_config();
+            }
+            ID_STARTUP => {
+                if let Err(err) = config::set_start_with_windows(!config::start_with_windows()) {
+                    log!("{err:#}");
+                }
+            }
+            ID_SETUP => launch_setup(),
+            ID_SIGN_OUT => sign_out(),
+            ID_OPEN_FOLDER => {
+                if let Ok(dir) = config::app_dir() {
+                    let _ = Command::new("explorer").arg(dir).spawn();
+                }
+            }
+            ID_QUIT => unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+            },
+            ID_DEVICE_DEFAULT => {
+                self.config.device_id.clear();
+                self.save_config();
+                self.rebind();
+            }
+            id if id >= ID_DEVICE_FIRST => {
+                if let Some(device) = self.menu_devices.get(id - ID_DEVICE_FIRST) {
+                    self.config.device_id = device.id.clone();
+                    self.save_config();
+                    self.rebind();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sign_out() {
+    // Revoking talks to Discord, so keep it off the UI thread.
+    std::thread::spawn(|| {
+        let message = match discord::sign_out() {
+            Ok(true) => "Signed out. Discord has revoked this app's access.".to_string(),
+            Ok(false) => {
+                "Signed out on this PC, but Discord couldn't be reached to revoke access. \
+                You can remove the app in Discord under User Settings > Authorized Apps."
+                    .to_string()
+            }
+            Err(err) => format!("Signing out failed: {err:#}"),
+        };
+        message_box(&message);
+    });
+}
+
+fn show_menu(hwnd: HWND) {
+    let Some(Ok(menu)) = with_app(|app| app.build_menu()) else {
+        return;
+    };
+    let command = unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        // Required so the menu closes when clicking elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        // Destroying the menu also destroys its Microphone submenu.
+        let _ = DestroyMenu(menu);
+        command.0 as usize
+    };
+    if command != 0 {
+        with_app(|app| app.handle_command(command));
+    }
+}
+
+extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_TRAY => {
+            let event = (lparam.0 & 0xffff) as u32;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                show_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MIC_MUTE_CHANGED => {
+            with_app(App::refresh_mute);
+            LRESULT(0)
+        }
+        WM_MIC_DEVICES_CHANGED => {
+            with_app(App::rebind);
+            LRESULT(0)
+        }
+        WM_LINK_STATUS => {
+            let link = LINK.lock().unwrap().clone();
+            with_app(|app| {
+                if app.link != link {
+                    app.link = link;
+                    app.update_icon();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RELOAD => {
+            with_app(App::reload);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ if message == *TASKBAR_CREATED => {
+            // Explorer restarted: the icon has to be added again.
+            with_app(App::add_icon);
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icon: a status-colored dot, struck through while the mic is muted
+// ---------------------------------------------------------------------------
+
+type Rgb = (u8, u8, u8);
+const GREEN: Rgb = (67, 181, 129);
+const RED: Rgb = (237, 66, 69);
+const AMBER: Rgb = (250, 166, 26);
+const GRAY: Rgb = (128, 132, 142);
+
+fn draw_icon(color: Rgb, muted: bool) -> Option<HICON> {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    let s = size as f32;
+    let center = s / 2.;
+    let radius = s * 0.44;
+    // Slash from top-left to bottom-right, as a distance-to-segment test.
+    let (ax, ay, bx, by) = (s * 0.27, s * 0.27, s * 0.73, s * 0.73);
+    let half_width = s * 0.075;
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let distance = ((px - center).powi(2) + (py - center).powi(2)).sqrt();
+            let alpha = (radius - distance + 0.5).clamp(0., 1.);
+            let mut rgb = (color.0 as f32, color.1 as f32, color.2 as f32);
+            if muted {
+                let t = (((px - ax) * (bx - ax) + (py - ay) * (by - ay))
+                    / ((bx - ax).powi(2) + (by - ay).powi(2)))
+                .clamp(0., 1.);
+                let (cx, cy) = (ax + t * (bx - ax), ay + t * (by - ay));
+                let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                let white = (half_width - d + 0.5).clamp(0., 1.);
+                rgb = (
+                    rgb.0 + (255. - rgb.0) * white,
+                    rgb.1 + (255. - rgb.1) * white,
+                    rgb.2 + (255. - rgb.2) * white,
+                );
+            }
+            // BGRA, top-down.
+            pixels.extend_from_slice(&[
+                rgb.2 as u8,
+                rgb.1 as u8,
+                rgb.0 as u8,
+                (alpha * 255.) as u8,
+            ]);
+        }
+    }
+    let mask_stride = ((size + 15) / 16 * 2) as usize;
+    let and_mask = vec![0_u8; mask_stride * size as usize];
+    unsafe { CreateIcon(None, size, size, 1, 32, and_mask.as_ptr(), pixels.as_ptr()).ok() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_every_icon_state() {
+        for color in [GREEN, RED, AMBER, GRAY] {
+            for muted in [false, true] {
+                let icon = draw_icon(color, muted).expect("icon");
+                unsafe { DestroyIcon(icon).unwrap() };
+            }
+        }
+    }
+}
