@@ -9,6 +9,7 @@ mod discord;
 mod log;
 mod setup;
 mod tray;
+mod update;
 
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -21,6 +22,7 @@ fn main() {
     let result = if std::env::args().skip(1).any(|arg| arg == "--setup") {
         setup::run()
     } else {
+        update::wait_for_previous_instance();
         tray::run()
     };
     if let Err(err) = result {

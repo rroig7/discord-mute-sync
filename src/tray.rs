@@ -5,6 +5,7 @@ use crate::{
     config::{self, Config},
     discord::{self, DiscordSettings, LinkState, LinkStatus},
     log,
+    update::{self, Release},
 };
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
@@ -26,18 +27,20 @@ use windows::{
         },
         UI::{
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-                DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-                GetSystemMetrics, HICON, HMENU, MB_ICONINFORMATION, MB_OK, MENU_ITEM_FLAGS,
-                MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-                PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-                SetForegroundWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
-                WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+                DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+                GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU, IDYES, KillTimer,
+                MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+                MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+                MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+                RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer,
+                TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+                WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+                WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -49,7 +52,15 @@ const WM_TRAY: u32 = WM_APP + 10;
 const WM_LINK_STATUS: u32 = WM_APP + 11;
 /// Posted by the setup wizard after it saves new settings or credentials.
 pub const WM_RELOAD: u32 = WM_APP + 12;
+/// An update check or install finished; the result is in `UPDATE_EVENTS`.
+const WM_UPDATE: u32 = WM_APP + 13;
 const TRAY_ID: u32 = 1;
+
+const TIMER_UPDATE_CHECK: usize = 1;
+const TIMER_UPDATE_EVENTS: usize = 2;
+/// The first automatic check waits a bit so it doesn't compete with startup.
+const FIRST_UPDATE_CHECK_MS: u32 = 30_000;
+const UPDATE_CHECK_INTERVAL_MS: u32 = 12 * 60 * 60 * 1000;
 
 const ID_ENABLED: usize = 100;
 const ID_STARTUP: usize = 101;
@@ -57,6 +68,9 @@ const ID_SETUP: usize = 102;
 const ID_SIGN_OUT: usize = 103;
 const ID_OPEN_FOLDER: usize = 104;
 const ID_QUIT: usize = 105;
+const ID_CHECK_UPDATES: usize = 106;
+const ID_INSTALL_UPDATE: usize = 107;
+const ID_AUTO_UPDATES: usize = 108;
 const ID_DEVICE_DEFAULT: usize = 200;
 const ID_DEVICE_FIRST: usize = 201;
 
@@ -64,6 +78,21 @@ static LINK: Lazy<Mutex<LinkStatus>> = Lazy::new(|| Mutex::new(LinkStatus::defau
 static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: Lazy<u32> =
     Lazy::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+static UPDATE_EVENTS: Lazy<Mutex<Vec<UpdateEvent>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+enum UpdateEvent {
+    Checked {
+        manual: bool,
+        result: Result<Option<Release>, String>,
+    },
+    Installed(Result<(), String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateTask {
+    Checking,
+    Installing,
+}
 
 struct App {
     hwnd: HWND,
@@ -74,6 +103,11 @@ struct App {
     icon: Option<HICON>,
     /// Devices shown in the open menu, indexed from `ID_DEVICE_FIRST`.
     menu_devices: Vec<audio::Device>,
+    /// A newer release found by the last check.
+    update: Option<Release>,
+    update_task: Option<UpdateTask>,
+    /// The release the last "update available" notification was about.
+    notified_tag: Option<String>,
 }
 
 thread_local! {
@@ -104,16 +138,25 @@ pub fn find_window() -> Option<HWND> {
         .filter(|hwnd| !hwnd.0.is_null())
 }
 
-fn message_box(text: &str) {
+fn show_message_box(text: &str, style: MESSAGEBOX_STYLE) -> bool {
     let text = wide(text);
-    unsafe {
+    let answer = unsafe {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
             w!("Discord Mute Sync"),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+            style | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+fn message_box(text: &str) {
+    show_message_box(text, MB_OK | MB_ICONINFORMATION);
+}
+
+fn confirm(text: &str) -> bool {
+    show_message_box(text, MB_YESNO | MB_ICONQUESTION)
 }
 
 fn launch_setup() {
@@ -139,6 +182,7 @@ pub fn run() -> Result<()> {
         message_box("Discord Mute Sync is already running. Look for its icon in the system tray.");
         return Ok(());
     }
+    update::remove_old_version();
 
     let module = unsafe { GetModuleHandleW(None)? };
     unsafe {
@@ -187,6 +231,9 @@ pub fn run() -> Result<()> {
         link: LinkStatus::default(),
         icon: None,
         menu_devices: Vec::new(),
+        update: None,
+        update_task: None,
+        notified_tag: None,
     };
     app.rebind();
     discord::start(
@@ -201,9 +248,12 @@ pub fn run() -> Result<()> {
         }),
     );
     app.add_icon();
+    unsafe {
+        SetTimer(hwnd, TIMER_UPDATE_CHECK, FIRST_UPDATE_CHECK_MS, None);
+    }
     let needs_setup = app.config.client_id.is_empty();
     APP.with(|cell| *cell.borrow_mut() = Some(app));
-    log!("started");
+    log!("started v{}", update::CURRENT);
     if needs_setup {
         launch_setup();
     }
@@ -296,7 +346,8 @@ impl App {
 
     fn tooltip(&self) -> String {
         format!(
-            "Discord Mute Sync\n{}\n{}",
+            "Discord Mute Sync v{}\n{}\n{}",
+            update::CURRENT,
             self.status_text(),
             self.mic_text()
         )
@@ -350,6 +401,58 @@ impl App {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &self.notify_data());
         }
+    }
+
+    /// A notification next to the tray (a toast on Windows 10 and 11).
+    fn show_balloon(&self, title: &str, text: &str) {
+        let mut data = self.notify_data();
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (slot, unit) in data
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(title.encode_utf16())
+        {
+            *slot = unit;
+        }
+        for (slot, unit) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_task.is_some() {
+            return;
+        }
+        self.update_task = Some(UpdateTask::Checking);
+        std::thread::spawn(move || {
+            let result = update::check().map_err(|err| {
+                log!("update check failed: {err:#}");
+                update::describe_error(&err)
+            });
+            post_update_event(UpdateEvent::Checked { manual, result });
+        });
+    }
+
+    fn start_install(&mut self) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        if self.update_task.is_some() {
+            return;
+        }
+        self.update_task = Some(UpdateTask::Installing);
+        std::thread::spawn(move || {
+            let result = update::install(&release).map_err(|err| {
+                log!("update install failed: {err:#}");
+                update::describe_error(&err)
+            });
+            post_update_event(UpdateEvent::Installed(result));
+        });
     }
 
     fn remove_icon(&mut self) {
@@ -454,6 +557,35 @@ impl App {
         unsafe {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
+        match (self.update_task, &self.update) {
+            (Some(UpdateTask::Checking), _) => {
+                append(menu, MF_STRING | MF_GRAYED, 0, "Checking for updates…")
+            }
+            (Some(UpdateTask::Installing), _) => {
+                append(menu, MF_STRING | MF_GRAYED, 0, "Downloading update…")
+            }
+            (None, Some(release)) => append(
+                menu,
+                MF_STRING,
+                ID_INSTALL_UPDATE,
+                &format!("Install update {}…", release.tag),
+            ),
+            (None, None) => append(
+                menu,
+                MF_STRING,
+                ID_CHECK_UPDATES,
+                &format!("Check for updates (v{})", update::CURRENT),
+            ),
+        }
+        append(
+            menu,
+            MF_STRING | checked(self.config.check_updates),
+            ID_AUTO_UPDATES,
+            "Check for updates automatically",
+        );
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         append(menu, MF_STRING, ID_QUIT, "Quit");
         Ok(menu)
     }
@@ -477,8 +609,13 @@ impl App {
                 }
             }
             ID_QUIT => unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(self.hwnd);
             },
+            ID_CHECK_UPDATES => self.start_update_check(true),
+            ID_AUTO_UPDATES => {
+                self.config.check_updates = !self.config.check_updates;
+                self.save_config();
+            }
             ID_DEVICE_DEFAULT => {
                 self.config.device_id.clear();
                 self.save_config();
@@ -512,6 +649,104 @@ fn sign_out() {
     });
 }
 
+fn post_update_event(event: UpdateEvent) {
+    UPDATE_EVENTS.lock().unwrap().push(event);
+    let hwnd = HWND(HWND_VALUE.load(Ordering::Relaxed) as _);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_UPDATE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Handles finished update work. Runs outside `with_app` so its message
+/// boxes don't hold the app state while they're open.
+fn process_update_events(hwnd: HWND) {
+    if !APP.with(|app| app.try_borrow_mut().is_ok()) {
+        // A nested message loop holds the state; try again shortly.
+        unsafe {
+            SetTimer(hwnd, TIMER_UPDATE_EVENTS, 250, None);
+        }
+        return;
+    }
+    let events = std::mem::take(&mut *UPDATE_EVENTS.lock().unwrap());
+    for event in events {
+        match event {
+            UpdateEvent::Checked { manual, result } => {
+                with_app(|app| {
+                    app.update_task = None;
+                    if let Ok(found) = &result {
+                        app.update = found.clone();
+                    }
+                    if manual {
+                        return;
+                    }
+                    let Some(release) = app.update.clone() else {
+                        return;
+                    };
+                    if app.notified_tag.as_deref() != Some(release.tag.as_str()) {
+                        app.notified_tag = Some(release.tag.clone());
+                        app.show_balloon(
+                            "Update available",
+                            &format!(
+                                "Discord Mute Sync {} is ready to install. Click here, or use the tray menu.",
+                                release.tag
+                            ),
+                        );
+                    }
+                });
+                if manual {
+                    match result {
+                        Ok(Some(_)) => offer_install(),
+                        Ok(None) => message_box(&format!(
+                            "You're up to date (version {}).",
+                            update::CURRENT
+                        )),
+                        Err(message) => {
+                            message_box(&format!("Couldn't check for updates.\n\n{message}"))
+                        }
+                    }
+                }
+            }
+            UpdateEvent::Installed(Ok(())) => match update::restart() {
+                Ok(()) => unsafe {
+                    let _ = DestroyWindow(hwnd);
+                },
+                Err(err) => {
+                    with_app(|app| app.update_task = None);
+                    message_box(&format!(
+                        "The update is installed, but the new version didn't start ({err:#}). \
+                        Quit and start Discord Mute Sync again to finish."
+                    ));
+                }
+            },
+            UpdateEvent::Installed(Err(message)) => {
+                with_app(|app| app.update_task = None);
+                message_box(&format!("Updating failed.\n\n{message}"));
+            }
+        }
+    }
+}
+
+/// Asks whether to install the release found by the last check.
+fn offer_install() {
+    let tag = with_app(|app| {
+        if app.update_task.is_some() {
+            return None;
+        }
+        app.update.as_ref().map(|release| release.tag.clone())
+    });
+    let Some(Some(tag)) = tag else {
+        return;
+    };
+    let question = format!(
+        "Discord Mute Sync {tag} is available. You have v{}.\n\n\
+        Install it now? It downloads the new version and restarts by itself.",
+        update::CURRENT
+    );
+    if confirm(&question) {
+        with_app(App::start_install);
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     let Some(Ok(menu)) = with_app(|app| app.build_menu()) else {
         return;
@@ -535,7 +770,10 @@ fn show_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         command.0 as usize
     };
-    if command != 0 {
+    if command == ID_INSTALL_UPDATE {
+        // It opens a message box, so it can't run inside `with_app`.
+        offer_install();
+    } else if command != 0 {
         with_app(|app| app.handle_command(command));
     }
 }
@@ -546,6 +784,34 @@ extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
             let event = (lparam.0 & 0xffff) as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 show_menu(hwnd);
+            } else if event == NIN_BALLOONUSERCLICK {
+                offer_install();
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE => {
+            process_update_events(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_UPDATE_CHECK => {
+                    unsafe {
+                        SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_CHECK_INTERVAL_MS, None);
+                    }
+                    with_app(|app| {
+                        if app.config.check_updates {
+                            app.start_update_check(false);
+                        }
+                    });
+                }
+                TIMER_UPDATE_EVENTS => {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_UPDATE_EVENTS);
+                    }
+                    process_update_events(hwnd);
+                }
+                _ => {}
             }
             LRESULT(0)
         }

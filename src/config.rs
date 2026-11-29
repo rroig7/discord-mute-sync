@@ -28,6 +28,9 @@ pub struct Config {
     /// Microphone endpoint to watch; empty follows the Windows default.
     #[serde(default)]
     pub device_id: String,
+    /// Look for a new version on GitHub at startup and twice a day.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -36,6 +39,7 @@ impl Default for Config {
             enabled: true,
             client_id: String::new(),
             device_id: String::new(),
+            check_updates: true,
         }
     }
 }

@@ -38,6 +38,12 @@ not connected. Hover it for details.
 - **Set up again…** / **Sign out of Discord**: sign-out also asks Discord to
   revoke the app's access.
 - **Open data folder**: config, encrypted credentials and `log.txt`.
+- **Check for updates**: shows the version you have. When a newer one exists
+  it becomes **Install update vX…**, which downloads it, swaps it in, and
+  restarts the app.
+- **Check for updates automatically**: on by default. Checks 30 seconds
+  after start and every 12 hours, and shows a notification when an update
+  is ready. Nothing installs without asking you.
 
 ## How it behaves
 
@@ -51,7 +57,9 @@ not connected. Hover it for details.
 ## Privacy and safety
 
 - It talks to the Discord app on your PC through Discord's local RPC pipe and
-  to `discord.com` over HTTPS for sign-in and token refresh. Nothing else.
+  to `discord.com` over HTTPS for sign-in and token refresh. To check for
+  updates it asks GitHub (`api.github.com`) for the latest release, and it
+  downloads from GitHub only when you choose to install. Nothing else.
 - It never sees your Discord password or account token. It asks for the `rpc`
   and `rpc.voice.write` scopes, the narrowest Discord offers for voice control.
   Those let an app control the local Discord client more broadly than mute
@@ -69,6 +77,24 @@ cargo build --release
 Tests: `cargo test`. With Discord running and a microphone plugged in,
 `cargo test -- --ignored` also checks the Discord pipe (using a made-up Client
 ID, so nothing changes in your account) and reads, never changes, the mic mute.
+
+## Releasing
+
+Commit your changes, then:
+
+```powershell
+.\scripts\release.ps1            # 0.1.0 -> 0.1.1
+.\scripts\release.ps1 minor      # 0.1.0 -> 0.2.0
+.\scripts\release.ps1 -DryRun    # test and build only, publish nothing
+```
+
+It bumps the version in `Cargo.toml`, runs the tests, builds, commits
+`Release vX.Y.Z`, tags it, pushes, and creates the GitHub release with the
+exe attached (notes are generated from the commits unless you pass
+`-Notes`). Running copies of the app then offer the update. It needs the
+GitHub CLI (`gh`) logged in, and the repo has to be public for the app to
+see releases. Use `-IncludeChanges` to commit uncommitted work as part of
+the release.
 
 ## Uninstall
 

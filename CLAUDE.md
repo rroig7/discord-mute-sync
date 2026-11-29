@@ -36,7 +36,10 @@ Cargo.lock was seeded from silence!'s lock so versions match a known-good set.
 | `src/audio.rs` | Core Audio: `MicWatcher` binds one capture endpoint (chosen id, else default eConsole capture), `devices()` for the menu. COM callbacks only `PostMessage` to the tray window |
 | `src/discord.rs` | Discord RPC client, OAuth token exchange/refresh/revoke, DPAPI-protected `auth.bin`, background worker, `describe_error` |
 | `src/setup.rs` | GPUI setup window (via `gpui-kit`: inputs, buttons, theme that follows system light/dark). Client ID + masked Client Secret (empty keeps the saved one), runs `discord::authorize` on its own thread, saves config, hands over to the tray. A second `--setup` focuses the open window by its title |
-| `src/config.rs` | `config.json` (`enabled`, `client_id`, `device_id`), `%APPDATA%\DiscordMuteSync`, HKCU `Run` value `DiscordMuteSync` |
+| `src/update.rs` | Update check against GitHub's `releases/latest` for `REPO` (`rroig7/discord-mute-sync`), self-install (download `.new`, rename running exe to `.old`, move new in place), `restart` with `--wait-for <pid>`, `.old` cleanup at tray start |
+| `scripts/release.ps1` | Bump version in `Cargo.toml`, test, build, commit `Release vX`, tag, push, `gh release create` with the exe. `-DryRun`, `-Version`, `minor`/`major`, `-Notes`, `-IncludeChanges`. Honors `CARGO_TARGET_DIR` |
+| `src/config.rs` | `config.json` (`enabled`, `client_id`, `device_id`, `check_updates`), `%APPDATA%\DiscordMuteSync`, HKCU `Run` value `DiscordMuteSync` |
+| `build.rs` | Procedurally draws the app icon (mic + sync badge on an indigo tile, original art, not Discord's logo), writes a multi-size `.ico` to `OUT_DIR`, embeds it as icon resource 1 via `embed-resource` (needs `rc.exe` from the Windows SDK). GPUI loads resource 1 for the setup window |
 | `src/log.rs` | `log!` macro → `log.txt`, rotates to `log.old.txt` past 512 KB |
 
 Data dir: `%APPDATA%\DiscordMuteSync\` → `config.json`, `auth.bin`, `log.txt`.
@@ -51,10 +54,20 @@ Data dir: `%APPDATA%\DiscordMuteSync\` → `config.json`, `auth.bin`, `log.txt`.
   uses `try_borrow_mut` so re-entrant window messages can't panic).
 - **Messages.** `WM_APP+1` mic mute changed, `WM_APP+2` devices changed,
   `WM_APP+10` tray icon, `WM_APP+11` link status, `WM_APP+12` `WM_RELOAD`
-  (setup tells a running tray to reload config). `TaskbarCreated` re-adds the icon.
+  (setup tells a running tray to reload config), `WM_APP+13` update check or
+  install finished (results queued in `UPDATE_EVENTS`). `TaskbarCreated`
+  re-adds the icon. Timers: 1 = automatic update check (30 s after start,
+  then every 12 h), 2 = retry update events if the app state was busy.
 - **Single instance.** Named mutexes `DiscordMuteSyncTray` and
   `DiscordMuteSyncSetup`. Setup finds the tray window by class name
   `DiscordMuteSyncTray`; if none, it spawns the exe.
+- **Updates.** Releases are tags `vX.Y.Z` with `discord-mute-sync.exe`
+  attached; the app compares the tag with `CARGO_PKG_VERSION`. Anything
+  that shows a message box (install prompt, check results) runs outside
+  `with_app`. After installing, the tray starts the new exe with
+  `--wait-for <pid>` and exits; the new one waits for that pid so the
+  single-instance mutex is free. The repo must be public, because the app
+  checks without a token and must never ship one.
 - **Auth handoff.** The worker reloads `auth.bin` whenever its mtime changes,
   so the setup process can write new tokens and the running tray picks them up.
 - **First run.** Saves a default config, turns on Start with Windows (pointing
@@ -97,8 +110,9 @@ Data dir: `%APPDATA%\DiscordMuteSync\` → `config.json`, `auth.bin`, `log.txt`.
 - Client secret and tokens live only in `auth.bin`, encrypted with DPAPI
   (`CryptProtectData`, current user, `CRYPTPROTECT_UI_FORBIDDEN`).
   `DiscordAuth` deliberately has no `Debug`. Never log secrets or tokens.
-- Network: only the local Discord pipe and `discord.com` over HTTPS
-  (`reqwest` + native-tls).
+- Network: only the local Discord pipe, `discord.com` over HTTPS, and
+  GitHub (`api.github.com` for the update check, GitHub's release download
+  hosts for installing). `reqwest` + native-tls.
 
 ## Testing rules
 
@@ -115,6 +129,8 @@ Data dir: `%APPDATA%\DiscordMuteSync\` → `config.json`, `auth.bin`, `log.txt`.
 - Everything builds and tests pass. Not yet verified end to end: the real
   authorize → mute flow with a user-owned Discord application (in particular,
   whether `redirect_uri` is required; there's a fallback for both).
-- Possible next steps: first commit, GitHub repo + a release with the exe
-  attached (it's unsigned, so SmartScreen will warn).
+- Repo: `rroig7/discord-mute-sync` (was private; the user chose to make it
+  public so update checks work). Releases come from `scripts/release.ps1`.
+  Not yet verified end to end: installing an update from a real release.
+  The exe is unsigned, so SmartScreen warns on first launch.
 - Commit or push only when the user asks.
