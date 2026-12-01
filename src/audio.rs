@@ -2,7 +2,8 @@
 //!
 //! The mute flag lives on the Windows audio endpoint, so it changes the same
 //! way no matter who flips it: silence! or another mute app, the Windows sound
-//! settings, or a headset button that reports to Windows. The COM callbacks
+//! settings, or a headset button that reports to Windows. With two-way sync
+//! the tray also sets that flag when Discord is muted by hand. The COM callbacks
 //! only post window messages; all real work happens on the tray thread.
 use anyhow::{Context, Result};
 use windows::{
@@ -185,6 +186,12 @@ impl MicWatcher {
     pub fn muted(&self) -> Result<bool> {
         let volume = self.volume.as_ref().context("no microphone")?;
         Ok(unsafe { volume.GetMute() }?.as_bool())
+    }
+
+    /// Sets the watched mic's Windows mute flag (two-way sync).
+    pub fn set_muted(&self, muted: bool) -> Result<()> {
+        let volume = self.volume.as_ref().context("no microphone")?;
+        unsafe { volume.SetMute(muted, std::ptr::null()) }.context("set microphone mute")
     }
 }
 

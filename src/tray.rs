@@ -14,7 +14,7 @@ use std::{
     process::Command,
     sync::{
         Mutex,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicI8, AtomicIsize, Ordering},
     },
 };
 use windows::{
@@ -54,10 +54,14 @@ const WM_LINK_STATUS: u32 = WM_APP + 11;
 pub const WM_RELOAD: u32 = WM_APP + 12;
 /// An update check or install finished; the result is in `UPDATE_EVENTS`.
 const WM_UPDATE: u32 = WM_APP + 13;
+/// Discord was muted or unmuted by hand (two-way sync); the value is in
+/// `DISCORD_MUTE`.
+const WM_DISCORD_MUTE: u32 = WM_APP + 14;
 const TRAY_ID: u32 = 1;
 
 const TIMER_UPDATE_CHECK: usize = 1;
 const TIMER_UPDATE_EVENTS: usize = 2;
+const TIMER_DISCORD_MUTE: usize = 3;
 /// The first automatic check waits a bit so it doesn't compete with startup.
 const FIRST_UPDATE_CHECK_MS: u32 = 30_000;
 const UPDATE_CHECK_INTERVAL_MS: u32 = 12 * 60 * 60 * 1000;
@@ -71,6 +75,7 @@ const ID_QUIT: usize = 105;
 const ID_CHECK_UPDATES: usize = 106;
 const ID_INSTALL_UPDATE: usize = 107;
 const ID_AUTO_UPDATES: usize = 108;
+const ID_TWO_WAY: usize = 109;
 const ID_DEVICE_DEFAULT: usize = 200;
 const ID_DEVICE_FIRST: usize = 201;
 
@@ -79,6 +84,8 @@ static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: Lazy<u32> =
     Lazy::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
 static UPDATE_EVENTS: Lazy<Mutex<Vec<UpdateEvent>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// The mic state Discord asked for: 1 muted, 0 unmuted, -1 nothing pending.
+static DISCORD_MUTE: AtomicI8 = AtomicI8::new(-1);
 
 enum UpdateEvent {
     Checked {
@@ -128,6 +135,7 @@ fn settings_of(config: &Config) -> DiscordSettings {
     DiscordSettings {
         enabled: config.enabled,
         client_id: config.client_id.clone(),
+        two_way: config.two_way,
     }
 }
 
@@ -246,6 +254,13 @@ pub fn run() -> Result<()> {
                 let _ = PostMessageW(hwnd, WM_LINK_STATUS, WPARAM(0), LPARAM(0));
             }
         }),
+        Box::new(|muted| {
+            DISCORD_MUTE.store(muted as i8, Ordering::Relaxed);
+            let hwnd = HWND(HWND_VALUE.load(Ordering::Relaxed) as _);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_DISCORD_MUTE, WPARAM(0), LPARAM(0));
+            }
+        }),
     );
     app.add_icon();
     unsafe {
@@ -298,6 +313,23 @@ impl App {
             self.muted = muted;
             self.update_icon();
         }
+    }
+
+    /// Two-way sync: Discord was muted or unmuted by hand, so the mic follows.
+    fn apply_discord_mute(&mut self, muted: bool) {
+        if !self.config.enabled || !self.config.two_way || self.muted == Some(muted) {
+            return;
+        }
+        let Some(watcher) = self.watcher.as_ref() else {
+            return;
+        };
+        if let Err(err) = watcher.set_muted(muted) {
+            log!(
+                "failed to {} the mic: {err:#}",
+                if muted { "mute" } else { "unmute" }
+            );
+        }
+        self.refresh_mute();
     }
 
     fn reload(&mut self) {
@@ -488,6 +520,18 @@ impl App {
             ID_ENABLED,
             "Sync mute to Discord",
         );
+        append(
+            menu,
+            MF_STRING
+                | checked(self.config.two_way)
+                | if self.config.enabled {
+                    MENU_ITEM_FLAGS(0)
+                } else {
+                    MF_GRAYED
+                },
+            ID_TWO_WAY,
+            "Muting in Discord mutes the mic",
+        );
 
         self.menu_devices = audio::devices().unwrap_or_default();
         let default_name = self
@@ -594,6 +638,10 @@ impl App {
         match id {
             ID_ENABLED => {
                 self.config.enabled = !self.config.enabled;
+                self.save_config();
+            }
+            ID_TWO_WAY => {
+                self.config.two_way = !self.config.two_way;
                 self.save_config();
             }
             ID_STARTUP => {
@@ -747,6 +795,21 @@ fn offer_install() {
     }
 }
 
+fn apply_discord_mute(hwnd: HWND) {
+    let pending = DISCORD_MUTE.swap(-1, Ordering::Relaxed);
+    if pending < 0 {
+        return;
+    }
+    if with_app(|app| app.apply_discord_mute(pending == 1)).is_none() {
+        // A nested message loop holds the state; try again shortly, unless
+        // a newer value has arrived meanwhile.
+        let _ = DISCORD_MUTE.compare_exchange(-1, pending, Ordering::Relaxed, Ordering::Relaxed);
+        unsafe {
+            SetTimer(hwnd, TIMER_DISCORD_MUTE, 100, None);
+        }
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     let Some(Ok(menu)) = with_app(|app| app.build_menu()) else {
         return;
@@ -793,6 +856,10 @@ extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
             process_update_events(hwnd);
             LRESULT(0)
         }
+        WM_DISCORD_MUTE => {
+            apply_discord_mute(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             match wparam.0 {
                 TIMER_UPDATE_CHECK => {
@@ -810,6 +877,12 @@ extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
                         let _ = KillTimer(hwnd, TIMER_UPDATE_EVENTS);
                     }
                     process_update_events(hwnd);
+                }
+                TIMER_DISCORD_MUTE => {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_DISCORD_MUTE);
+                    }
+                    apply_discord_mute(hwnd);
                 }
                 _ => {}
             }

@@ -33,6 +33,11 @@ is muted, **amber** when something needs attention, **gray** when paused or
 not connected. Hover it for details.
 
 - **Sync mute to Discord**: pause or resume.
+- **Muting in Discord mutes the mic**: two-way sync, off by default. When on,
+  clicking mute or unmute in Discord also mutes or unmutes your microphone in
+  Windows. If you authorized before this option existed, use **Set up
+  again…** and authorize once more (it needs the `rpc.voice.read` scope); until
+  then the icon turns amber and only mic-to-Discord sync works.
 - **Microphone**: follow the Windows default microphone, or pick one.
 - **Start with Windows**: turned on at first run.
 - **Set up again…** / **Sign out of Discord**: sign-out also asks Discord to
@@ -52,7 +57,10 @@ not connected. Hover it for details.
   mute and unmute both mirror.
 - If Discord isn't running it waits and connects when it starts, and it
   reconnects by itself after Discord restarts. Tokens refresh automatically.
-- It's one-way: muting in Discord does not mute your microphone.
+- By default it's one-way: muting in Discord does not mute your microphone.
+  Turn on **Muting in Discord mutes the mic** for two-way sync. Only changes
+  you make in Discord after it connects are copied; starting the app never
+  changes your mic. Only Discord's mute is copied, not deafen.
 
 ## Privacy and safety
 
@@ -60,10 +68,11 @@ not connected. Hover it for details.
   to `discord.com` over HTTPS for sign-in and token refresh. To check for
   updates it asks GitHub (`api.github.com`) for the latest release, and it
   downloads from GitHub only when you choose to install. Nothing else.
-- It never sees your Discord password or account token. It asks for the `rpc`
-  and `rpc.voice.write` scopes, the narrowest Discord offers for voice control.
-  Those let an app control the local Discord client more broadly than mute
-  (for example switching voice channels); this app only ever sends mute.
+- It never sees your Discord password or account token. It asks for the
+  `rpc`, `rpc.voice.read` and `rpc.voice.write` scopes, the narrowest Discord
+  offers for voice control. Those let an app control the local Discord client
+  more broadly than mute (for example switching voice channels); this app only
+  ever sends mute, and only reads your voice settings for two-way sync.
 - The Client Secret and tokens are stored in `%APPDATA%\DiscordMuteSync\auth.bin`,
   encrypted for your Windows user with DPAPI.
 

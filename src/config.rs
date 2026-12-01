@@ -28,6 +28,9 @@ pub struct Config {
     /// Microphone endpoint to watch; empty follows the Windows default.
     #[serde(default)]
     pub device_id: String,
+    /// Also mirror mute changes made in Discord onto the mic.
+    #[serde(default)]
+    pub two_way: bool,
     /// Look for a new version on GitHub at startup and twice a day.
     #[serde(default = "default_true")]
     pub check_updates: bool,
@@ -39,6 +42,7 @@ impl Default for Config {
             enabled: true,
             client_id: String::new(),
             device_id: String::new(),
+            two_way: false,
             check_updates: true,
         }
     }

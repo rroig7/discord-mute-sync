@@ -13,9 +13,14 @@
 //! - `auth.bin` holds the client secret and OAuth tokens, encrypted for the
 //!   current Windows user with DPAPI.
 //!
-//! Sync is one-way (mic to Discord). When the connection is first made, only a
-//! muted mic is pushed, so connecting never unmutes someone who muted
-//! themselves in Discord on purpose; after that both mute and unmute mirror.
+//! Sync runs mic to Discord. When the connection is first made, only a muted
+//! mic is pushed, so connecting never unmutes someone who muted themselves in
+//! Discord on purpose; after that both mute and unmute mirror.
+//!
+//! With two-way sync on, the worker also subscribes to `VOICE_SETTINGS_UPDATE`
+//! and reports changes made in Discord through `on_discord_mute`, so the tray
+//! can set the Windows mic to match. Only changes count: Discord's state at
+//! connect time is a baseline and never touches the mic.
 use anyhow::{Context, Result, anyhow, bail};
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -35,13 +40,17 @@ pub const DEVELOPER_PORTAL_URL: &str = "https://discord.com/developers/applicati
 /// Registered on the user's application; the token exchange sends it back.
 pub const REDIRECT_URI: &str = "http://localhost";
 const TOKEN_URL: &str = "https://discord.com/api/v10/oauth2/token";
-const SCOPES: &[&str] = &["rpc", "rpc.voice.write"];
+/// `rpc.voice.read` is only used by two-way sync (to hear about mute changes
+/// made in Discord); older authorizations without it still sync one way.
+const SCOPES: &[&str] = &["rpc", "rpc.voice.read", "rpc.voice.write"];
 const USER_AGENT: &str = concat!("discord-mute-sync/", env!("CARGO_PKG_VERSION"));
 const REVOKE_URL: &str = "https://discord.com/api/v10/oauth2/token/revoke";
 
 /// How often the worker looks for Discord while it is not connected, and
 /// checks the pipe while it is.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// How often the pipe is checked for Discord's mute events in two-way sync.
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Refresh the access token when it expires within this many seconds.
 const REFRESH_MARGIN_SECS: u64 = 300;
 const MAX_FRAME_LEN: usize = 1 << 20;
@@ -61,6 +70,8 @@ const OP_PONG: u32 = 4;
 pub struct DiscordSettings {
     pub enabled: bool,
     pub client_id: String,
+    /// Also mirror mute changes made in Discord onto the Windows mic.
+    pub two_way: bool,
 }
 
 impl DiscordSettings {
@@ -326,6 +337,8 @@ pub fn describe_error(err: &anyhow::Error) -> String {
 
 struct Rpc {
     pipe: File,
+    /// `mute` from each `VOICE_SETTINGS_UPDATE` event, oldest first.
+    mute_events: Vec<bool>,
 }
 
 impl Rpc {
@@ -338,7 +351,10 @@ impl Rpc {
                 // Not found, or every instance busy: try the next index.
                 Err(_) => continue,
             };
-            let mut rpc = Self { pipe };
+            let mut rpc = Self {
+                pipe,
+                mute_events: Vec::new(),
+            };
             rpc.write_frame(OP_HANDSHAKE, &json!({ "v": 1, "client_id": client_id }))?;
             loop {
                 let (op, payload) = rpc.read_frame()?;
@@ -387,16 +403,20 @@ impl Rpc {
 
     /// Sends a command and waits for the response with the same nonce.
     fn command(&mut self, cmd: &str, args: Value) -> Result<Value> {
+        self.send_command(json!({ "cmd": cmd, "args": args }))
+    }
+
+    /// Sends `request` (a command without its nonce) and waits for the
+    /// response. Events read meanwhile are kept in `mute_events`.
+    fn send_command(&mut self, mut request: Value) -> Result<Value> {
         static NONCE: AtomicU64 = AtomicU64::new(1);
         let nonce = format!(
             "silence-{}-{}",
             std::process::id(),
             NONCE.fetch_add(1, Ordering::Relaxed)
         );
-        self.write_frame(
-            OP_FRAME,
-            &json!({ "cmd": cmd, "args": args, "nonce": nonce }),
-        )?;
+        request["nonce"] = json!(nonce);
+        self.write_frame(OP_FRAME, &request)?;
         loop {
             let (op, payload) = self.read_frame()?;
             match op {
@@ -411,8 +431,19 @@ impl Rpc {
                     return Err(anyhow!(RpcError::from_value(&payload))
                         .context("Discord closed the connection"));
                 }
+                OP_FRAME => self.note_event(&payload),
                 _ => {}
             }
+        }
+    }
+
+    /// Keeps the mute state from a `VOICE_SETTINGS_UPDATE` event.
+    fn note_event(&mut self, payload: &Value) {
+        if payload["cmd"] == "DISPATCH"
+            && payload["evt"] == "VOICE_SETTINGS_UPDATE"
+            && let Some(muted) = payload["data"]["mute"].as_bool()
+        {
+            self.mute_events.push(muted);
         }
     }
 
@@ -446,6 +477,7 @@ impl Rpc {
                     }
                 }
                 Ok((OP_CLOSE, _)) | Err(_) => return false,
+                Ok((OP_FRAME, payload)) => self.note_event(&payload),
                 Ok(_) => {}
             }
         }
@@ -459,6 +491,22 @@ impl Rpc {
     fn set_mute(&mut self, muted: bool) -> Result<()> {
         self.command("SET_VOICE_SETTINGS", json!({ "mute": muted }))?;
         Ok(())
+    }
+
+    /// Subscribes to Discord's voice settings changes and returns the
+    /// current mute state as the baseline. Needs `rpc.voice.read`.
+    fn watch_voice_settings(&mut self) -> Result<bool> {
+        self.send_command(json!({
+            "cmd": "SUBSCRIBE",
+            "evt": "VOICE_SETTINGS_UPDATE",
+            "args": {},
+        }))?;
+        let settings = self.command("GET_VOICE_SETTINGS", json!({}))?;
+        // Anything that arrived so far is covered by the baseline.
+        self.mute_events.clear();
+        settings["mute"]
+            .as_bool()
+            .context("Discord didn't report its mute state")
     }
 }
 
@@ -684,17 +732,25 @@ enum Message {
 static WORKER: OnceCell<flume::Sender<Message>> = OnceCell::new();
 
 type StatusCallback = Box<dyn Fn(LinkStatus) + Send>;
+type MuteCallback = Box<dyn Fn(bool) + Send>;
 
 /// Starts the sync worker; later calls are ignored. `on_status` runs on the
-/// worker thread whenever the connection state changes.
-pub fn start(settings: DiscordSettings, muted: bool, on_status: StatusCallback) {
+/// worker thread whenever the connection state changes. With two-way sync,
+/// `on_discord_mute` runs there when the user mutes or unmutes in Discord and
+/// the mic should follow.
+pub fn start(
+    settings: DiscordSettings,
+    muted: bool,
+    on_status: StatusCallback,
+    on_discord_mute: MuteCallback,
+) {
     let (sender, receiver) = flume::unbounded();
     if WORKER.set(sender).is_err() {
         return;
     }
     let spawned = thread::Builder::new()
         .name("discord-sync".into())
-        .spawn(move || Worker::new(settings, muted, on_status).run(receiver));
+        .spawn(move || Worker::new(settings, muted, on_status, on_discord_mute).run(receiver));
     if let Err(err) = spawned {
         crate::log!("failed to start Discord sync: {err:#}");
     }
@@ -720,6 +776,11 @@ struct Worker {
     desired: bool,
     /// What this connection last told Discord; `None` forces a send.
     sent: Option<bool>,
+    /// Discord's mute state as last seen (two-way sync only); `None` until
+    /// the baseline is read after connecting.
+    discord: Option<bool>,
+    /// Why Discord's mute state can't be watched (two-way sync only).
+    watch_error: Option<String>,
     rpc: Option<Rpc>,
     auth: Option<DiscordAuth>,
     /// Modification time of the auth file as last loaded or written.
@@ -732,15 +793,23 @@ struct Worker {
     /// Display name from the current connection.
     username: String,
     on_status: StatusCallback,
+    on_discord_mute: MuteCallback,
 }
 
 impl Worker {
-    fn new(mut settings: DiscordSettings, muted: bool, on_status: StatusCallback) -> Self {
+    fn new(
+        mut settings: DiscordSettings,
+        muted: bool,
+        on_status: StatusCallback,
+        on_discord_mute: MuteCallback,
+    ) -> Self {
         settings.normalize();
         Self {
             settings,
             desired: muted,
             sent: None,
+            discord: None,
+            watch_error: None,
             rpc: None,
             auth: None,
             auth_stamp: None,
@@ -750,12 +819,21 @@ impl Worker {
             status: None,
             username: String::new(),
             on_status,
+            on_discord_mute,
         }
     }
 
     fn run(mut self, receiver: flume::Receiver<Message>) {
         loop {
-            match receiver.recv_timeout(POLL_INTERVAL) {
+            // Discord's events arrive on the pipe, which can't wake the
+            // channel, so check it often while they matter.
+            let watching = self.rpc.is_some() && self.discord.is_some();
+            let timeout = if watching {
+                EVENT_POLL_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
+            match receiver.recv_timeout(timeout) {
                 Ok(message) => self.handle(message),
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => return,
@@ -791,6 +869,48 @@ impl Worker {
         if self.status.as_ref() != Some(&status) {
             (self.on_status)(status.clone());
             self.status = Some(status);
+        }
+    }
+
+    /// Connected, unless two-way sync couldn't start.
+    fn set_connected(&mut self) {
+        match self.watch_error.clone() {
+            Some(problem) => self.set_status(LinkState::NeedsAttention, problem),
+            None => {
+                let username = self.username.clone();
+                self.set_status(LinkState::Connected, username);
+            }
+        }
+    }
+
+    /// Acts on mute changes Discord reported since the last call. A change
+    /// counts only when it differs from Discord's last known state, so the
+    /// echo of our own `SET_VOICE_SETTINGS` is ignored.
+    fn handle_discord_events(&mut self) {
+        if let Some(rpc) = self.rpc.as_mut() {
+            let events = std::mem::take(&mut rpc.mute_events);
+            self.apply_discord_events(events);
+        }
+    }
+
+    fn apply_discord_events(&mut self, events: Vec<bool>) {
+        for muted in events {
+            let Some(known) = self.discord else {
+                continue;
+            };
+            self.discord = Some(muted);
+            if known == muted || muted == self.desired {
+                continue;
+            }
+            crate::log!(
+                "Discord was {} by hand; setting the mic to match",
+                if muted { "muted" } else { "unmuted" }
+            );
+            // The mic change comes back through `notify_mute` with the same
+            // value, which then needs no send.
+            self.desired = muted;
+            self.sent = Some(muted);
+            (self.on_discord_mute)(muted);
         }
     }
 
@@ -831,6 +951,7 @@ impl Worker {
         {
             self.rpc = None;
         }
+        self.handle_discord_events();
 
         // One retry covers a connection Discord dropped since the last check.
         for _ in 0..2 {
@@ -852,9 +973,13 @@ impl Worker {
             };
             match rpc.set_mute(desired) {
                 Ok(()) => {
+                    // Events read during the command predate it.
+                    self.handle_discord_events();
+                    if self.discord.is_some() {
+                        self.discord = Some(desired);
+                    }
                     self.sent = Some(desired);
-                    let username = self.username.clone();
-                    self.set_status(LinkState::Connected, username);
+                    self.set_connected();
                     return;
                 }
                 // Discord answered but refused (e.g. a missing scope): the
@@ -888,11 +1013,28 @@ impl Worker {
             }
             Err(err) => return Err(err),
         };
+        self.discord = None;
+        self.watch_error = None;
+        if self.settings.two_way {
+            match rpc.watch_voice_settings() {
+                Ok(muted) => self.discord = Some(muted),
+                // Usually an authorization from before two-way sync existed,
+                // without `rpc.voice.read`. Mic to Discord still works.
+                Err(err) if rpc_error(&err).is_some() => {
+                    crate::log!("can't watch Discord's mute state: {err:#}");
+                    self.watch_error = Some(
+                        "Discord didn't share its mute state. Use Set up again… and authorize                         once more so muting in Discord can mute the mic."
+                            .into(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         self.rpc = Some(rpc);
         // Push a muted mic right away, but never unmute on connect.
         self.sent = (!self.desired).then_some(false);
-        self.set_status(LinkState::Connected, username.clone());
         self.username = username;
+        self.set_connected();
         Ok(())
     }
 
@@ -949,6 +1091,65 @@ mod tests {
         assert!(auth.authorized_for(" 123 "));
         assert!(!auth.authorized_for("456"));
         assert!(!DiscordAuth::default().authorized_for(""));
+    }
+
+    /// A worker in two-way sync that has read Discord's baseline, plus the
+    /// mic changes it asked for.
+    fn two_way_worker(
+        mic_muted: bool,
+        discord_muted: bool,
+    ) -> (Worker, std::sync::Arc<std::sync::Mutex<Vec<bool>>>) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = asked.clone();
+        let mut worker = Worker::new(
+            DiscordSettings {
+                enabled: true,
+                client_id: "1".into(),
+                two_way: true,
+            },
+            mic_muted,
+            Box::new(|_| {}),
+            Box::new(move |muted| sink.lock().unwrap().push(muted)),
+        );
+        worker.discord = Some(discord_muted);
+        worker.sent = Some(mic_muted);
+        (worker, asked)
+    }
+
+    #[test]
+    fn discord_mute_by_hand_mutes_the_mic() {
+        let (mut worker, asked) = two_way_worker(false, false);
+        worker.apply_discord_events(vec![true]);
+        assert_eq!(*asked.lock().unwrap(), vec![true]);
+        assert!(worker.desired);
+        // The mic change comes back and needs no send.
+        assert_eq!(worker.sent, Some(true));
+
+        worker.apply_discord_events(vec![false]);
+        assert_eq!(*asked.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn echo_of_our_own_change_is_ignored() {
+        // Discord confirms what it already had.
+        let (mut worker, asked) = two_way_worker(false, false);
+        worker.apply_discord_events(vec![false]);
+        assert!(asked.lock().unwrap().is_empty());
+
+        // Discord already knew about our mute; the mic was unmuted since.
+        let (mut worker, asked) = two_way_worker(false, true);
+        worker.apply_discord_events(vec![true, true]);
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(!worker.desired);
+    }
+
+    #[test]
+    fn no_baseline_means_no_mic_changes() {
+        let (mut worker, asked) = two_way_worker(false, false);
+        worker.discord = None;
+        worker.apply_discord_events(vec![true]);
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(!worker.desired);
     }
 
     #[test]
